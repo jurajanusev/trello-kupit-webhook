@@ -9,6 +9,7 @@ import unicodedata
 import time
 from datetime import datetime
 from threading import Lock
+from zoneinfo import ZoneInfo
 from update_dok4_plan_local import (
     Trello as Dok4ScheduleTrello,
     apply as apply_dok4_schedule,
@@ -1924,23 +1925,30 @@ def trello_webhook():
         if not source.get("id") or not item_id:
             return jsonify({"status": "ignored"})
 
-        card = trello_get(f"/cards/{source['id']}", {"fields": "idBoard,shortUrl,closed"})
+        card = trello_get(f"/cards/{source['id']}", {"fields": "idBoard,shortUrl,closed,due"})
         target_list = CHECKLIST_TODO_LISTS.get(card.get("idBoard"))
         if not target_list or card.get("closed"):
             return jsonify({"status": "ignored"})
 
         marker = f"<!-- checklist-todo:{item_id} -->"
         title = " ".join(item_name.split())[:512]
-        description = f"Zdrojová karta: {card['shortUrl']}\n\n{marker}"
+        description_parts = [f"Zdrojová karta: {card['shortUrl']}"]
+        if due := card.get("due"):
+            shooting_date = datetime.fromisoformat(due.replace("Z", "+00:00")).astimezone(
+                ZoneInfo("Europe/Bratislava")
+            ).date()
+            # The Android plan treats cards with a due date as scenes, even without checklists.
+            description_parts.append(f"**Termín natáčania:** {shooting_date:%d.%m.%Y}")
         if title != item_name:
-            description = f"{item_name}\n\n{description}"
+            description_parts.insert(0, item_name)
+        description_parts.append(marker)
 
         with checklist_todo_lock:
             existing = trello_get(f"/lists/{target_list}/cards", {"filter": "all", "fields": "desc"})
             if any(marker in (entry.get("desc") or "") for entry in existing):
                 return jsonify({"status": "already_copied"})
             copy = trello_post_body("/cards", {
-                "idList": target_list, "name": title, "desc": description, "pos": "bottom",
+                "idList": target_list, "name": title, "desc": "\n\n".join(description_parts), "pos": "bottom",
             })
         return jsonify({"status": "copied", "card_id": copy["id"]})
     except requests.RequestException as exc:
@@ -1962,14 +1970,14 @@ def checklist_todo_item(action):
         return ""
     item = data.get("checkItem")
     name = item.get("name") if isinstance(item, dict) else None
-    if not isinstance(name, str) or not name.rstrip().endswith(CHECKLIST_TODO_TAG):
+    if not isinstance(name, str) or not name.lstrip().startswith(CHECKLIST_TODO_TAG):
         return ""
     if action_type == "updateCheckItem":
         old = data.get("old")
         old_name = old.get("name") if isinstance(old, dict) else None
-        if not isinstance(old_name, str) or old_name.rstrip().endswith(CHECKLIST_TODO_TAG):
+        if not isinstance(old_name, str) or old_name.lstrip().startswith(CHECKLIST_TODO_TAG):
             return ""
-    return name.rstrip().removesuffix(CHECKLIST_TODO_TAG).strip()
+    return name.lstrip().removeprefix(CHECKLIST_TODO_TAG).strip()
 
 
 @app.route("/api/create-riverdale-workflow-test-v2", methods=["POST"])

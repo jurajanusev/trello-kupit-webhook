@@ -13,7 +13,7 @@ class ChecklistTodoWebhookTests(unittest.TestCase):
     dunaj_id = "6466543bbf50b83e3e3a1f1c"
     riverdale_id = "69c2c8feeaf34dde0a908a93"
 
-    def make_action(self, board_id, action_type="updateCheckItem", name="Stolová lampa !!!", old="Stolová lampa"):
+    def make_action(self, board_id, action_type="updateCheckItem", name="!!! Stolová lampa", old="Stolová lampa"):
         return {
             "id": self.action_id,
             "type": action_type,
@@ -26,22 +26,26 @@ class ChecklistTodoWebhookTests(unittest.TestCase):
         }
 
     def test_copy_for_rename_on_dunaj_and_creation_on_riverdale(self):
-        for board_id, list_id, action_type in (
-            (self.dunaj_id, "69e53446a823be00f2e5e837", "updateCheckItem"),
-            (self.riverdale_id, "6a4776f530468dee7ea5fbfc", "createCheckItem"),
+        for board_id, list_id, action_type, due in (
+            (self.dunaj_id, "69e53446a823be00f2e5e837", "updateCheckItem", "2026-11-28T23:30:00.000Z"),
+            (self.riverdale_id, "6a4776f530468dee7ea5fbfc", "createCheckItem", None),
         ):
             with self.subTest(board_id=board_id):
                 action = self.make_action(board_id, action_type)
-                card = {"idBoard": board_id, "shortUrl": "https://trello.com/c/source"}
+                card = {"idBoard": board_id, "shortUrl": "https://trello.com/c/source", "due": due}
                 with patch("app.trello_get", side_effect=[action, card, []]) as read:
                     with patch("app.trello_post_body", return_value={"id": "copy"}) as write:
                         response = app.test_client().post("/trello-webhook", json={"action": action})
                 self.assertEqual(response.get_json(), {"status": "copied", "card_id": "copy"})
                 self.assertEqual(read.call_args_list[0].args, (f"/actions/{self.action_id}",))
+                self.assertIn("due", read.call_args_list[1].args[1]["fields"].split(","))
+                description = "Zdrojová karta: https://trello.com/c/source\n\n"
+                if due:
+                    description += "**Termín natáčania:** 29.11.2026\n\n"
                 write.assert_called_once_with("/cards", {
                     "idList": list_id,
                     "name": "Stolová lampa",
-                    "desc": "Zdrojová karta: https://trello.com/c/source\n\n<!-- checklist-todo:item -->",
+                    "desc": description + "<!-- checklist-todo:item -->",
                     "pos": "bottom",
                 })
 
@@ -49,7 +53,9 @@ class ChecklistTodoWebhookTests(unittest.TestCase):
         actions = (
             self.make_action(self.dunaj_id, name="Lampa [z]"),
             self.make_action(self.dunaj_id, name="Lampa !!! poznámka"),
-            self.make_action(self.dunaj_id, name="Druhá lampa !!!", old="Lampa !!!"),
+            self.make_action(self.dunaj_id, name="Lampa !!!"),
+            self.make_action(self.dunaj_id, name="!!! Druhá lampa", old="!!! Lampa"),
+            self.make_action(self.dunaj_id, name="!!!"),
             self.make_action(self.dunaj_id, action_type="updateCheckItemStateOnCard"),
             self.make_action("other-board"),
         )
@@ -70,7 +76,7 @@ class ChecklistTodoWebhookTests(unittest.TestCase):
             write.assert_not_called()
 
     def test_repeated_delivery_does_not_create_another_copy(self):
-        action = self.make_action(self.dunaj_id)
+        action = self.make_action(self.dunaj_id, old="Stolová lampa !!!")
         card = {"idBoard": self.dunaj_id, "shortUrl": "https://trello.com/c/source"}
         cards = [{"desc": "Zdrojová karta\n\n<!-- checklist-todo:item -->"}]
         with patch("app.trello_get", side_effect=[action, card, cards]):
