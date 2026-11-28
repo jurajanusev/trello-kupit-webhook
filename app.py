@@ -1902,7 +1902,7 @@ def home():
 
 @app.route("/trello-webhook", methods=["HEAD"])
 def trello_head():
-    return "", 200, {"X-Checklist-ToDo-Sync": "bidirectional"}
+    return "", 200, {"X-Checklist-ToDo-Sync": "bidirectional-v2"}
 
 
 @app.route("/trello-webhook", methods=["POST"])
@@ -1967,6 +1967,14 @@ def checklist_todo_update(path, changes):
     return trello_put_body(path, changes, client_identifier=CHECKLIST_TODO_CLIENT)
 
 
+def checklist_todo_newer_card_completion(card_id, event_date):
+    if not event_date:
+        return False
+    recent = trello_get(f"/cards/{card_id}/actions", {"filter": "updateCard:dueComplete", "limit": 1})
+    return any(entry.get("date", "") > event_date and "dueComplete" in entry["data"].get("old", {})
+               for entry in recent)
+
+
 def checklist_todo_copy(card, target_list, item_id, item_name, complete):
     title = " ".join(item_name.split())[:512]
     parts = [f"Zdrojová karta: {card['shortUrl']}"]
@@ -2014,7 +2022,9 @@ def checklist_todo_from_item(action):
         if entry.get("closed"):
             continue
         changes = {}
-        if entry.get("dueComplete") != complete:
+        # A delayed checklist callback must not roll back a newer user click on the ToDo card.
+        if (entry.get("dueComplete") != complete
+                and not checklist_todo_newer_card_completion(entry["id"], action.get("date"))):
             changes["dueComplete"] = str(complete).lower()
         if action["type"] == "updateCheckItem" and entry.get("name") != title:
             changes["name"] = title

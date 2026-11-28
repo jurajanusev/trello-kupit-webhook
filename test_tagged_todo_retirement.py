@@ -132,6 +132,22 @@ class ChecklistTodoWebhookTests(unittest.TestCase):
         self.assertEqual(response.get_json(), {"status": "stale"})
         write.assert_not_called()
 
+    def test_delayed_checklist_event_cannot_overwrite_a_newer_todo_click(self):
+        action = self.make_action(self.riverdale_id, "updateCheckItemStateOnCard")
+        action["date"] = "2026-11-28T18:43:13.800Z"
+        action["data"]["checkItem"]["state"] = "incomplete"
+        card = {"idBoard": self.riverdale_id}
+        item = {"name": "!!! Stolová lampa", "state": "incomplete"}
+        copies = [{"id": "copy", "dueComplete": True,
+                   "desc": f"<!-- checklist-todo:{self.item_id} -->"}]
+        recent = [{"date": "2026-11-28T18:43:16.784Z", "data": {"old": {"dueComplete": False}}}]
+        with patch("app.trello_get", side_effect=[action, card, item, copies, recent]) as read:
+            with patch("app.trello_put_body") as write:
+                response = app.test_client().post("/trello-webhook", json={"action": action})
+        self.assertEqual(response.status_code, 200)
+        read.assert_called_with("/cards/copy/actions", {"filter": "updateCard:dueComplete", "limit": 1})
+        write.assert_not_called()
+
     def test_ignores_loopback_delivery(self):
         action = self.make_action(self.dunaj_id)
         with patch("app.trello_get") as read:
