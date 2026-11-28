@@ -2,7 +2,6 @@ import json
 import os
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 os.environ.setdefault("TRELLO_KEY", "test-key")
 os.environ.setdefault("TRELLO_TOKEN", "test-token")
@@ -66,41 +65,6 @@ class Dok4August7ScheduleTests(unittest.TestCase):
             headers={"X-Sync-Key": app.DOK4_CURRENT_SCHEDULE_KEY},
         )
         self.assertEqual(response.status_code, 410)
-
-    def test_prop_dry_run_reports_only_real_date_changes(self):
-        scene = {
-            "id": "scene", "name": "08/1. Test", "desc": "", "due": "2026-08-09T10:00:00.000Z",
-            "dueComplete": False, "shortUrl": "https://trello.com/c/scene", "closed": False,
-            "idList": "series", "checklists": [{"name": "Rekvizity", "checkItems": [{"name": "[z] Kufor"}]}],
-        }
-        todo = {
-            "id": "todo-card", "name": "Kufor - 08/1. Test", "desc": "", "due": "2026-08-02T10:00:00.000Z",
-            "shortUrl": "https://trello.com/c/todo", "closed": False, "pos": 1,
-        }
-
-        def fake_get(path, params=None):
-            if path == "/boards/lzNy4AtY":
-                return {"id": "board", "name": "DOK 4", "url": "https://trello.com/b/lzNy4AtY"}
-            if path == "/boards/board/lists":
-                return [{"id": "series", "name": "VŠETKY EPIZÓDY", "pos": 1, "closed": False},
-                        {"id": "todo", "name": "ToDo", "pos": 2, "closed": False}]
-            if path == "/lists/series/cards":
-                return [scene]
-            if path == "/lists/todo/cards":
-                return [todo]
-            raise AssertionError((path, params))
-
-        with patch.object(app, "trello_get", side_effect=fake_get):
-            response = app.app.test_client().post(
-                "/api/sync-dok4-prop-cards?mode=dry-run",
-                headers={"X-Prop-Sync-Key": "dunaj-props-sync-7f32b861"},
-            )
-        payload = response.get_json()
-        self.assertEqual(payload["to_update"], 1)
-        self.assertEqual(payload["unchanged"], 0)
-        self.assertIn("due", payload["sample"][0]["fields"])
-        self.assertEqual(payload["sample"][0]["desired_due"][:10], "2026-08-09")
-
 
 if __name__ == "__main__":
     unittest.main()

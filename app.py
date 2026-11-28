@@ -1,17 +1,13 @@
-processed_actions = set()
-
 from flask import Flask, request, jsonify
 from flask import send_from_directory
 from pathlib import Path
 import re
 import requests
-from board_routing import resolve_target_list_id
 import os
 import json
 import unicodedata
 import time
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
+from datetime import datetime
 from update_dok4_plan_local import (
     Trello as Dok4ScheduleTrello,
     apply as apply_dok4_schedule,
@@ -105,7 +101,7 @@ MICROSOFT_CLIENT_SECRET = os.environ.get("MICROSOFT_CLIENT_SECRET")
 MICROSOFT_REFRESH_TOKEN = os.environ.get("MICROSOFT_REFRESH_TOKEN")
 MICROSOFT_AUTHORITY = os.environ.get("MICROSOFT_AUTHORITY", "consumers")
 TODO_LIST_ID = os.environ.get("TODO_LIST_ID")
-TODO_TASK_TITLE_TEMPLATE = os.environ.get("TODO_TASK_TITLE_TEMPLATE", "{item} - {card}")
+
 
 DEFAULT_BOARD_CONFIG = {
     "69cd95eed6bf6120fee7dd22": {
@@ -170,6 +166,7 @@ BOARD_TARGET_LISTS = {
     "lzNy4AtY": "6a057f30a60d4ab5aee502b6",  # DOK4
 }
 
+# Used to interpret legacy checklist text in the continuity registry.
 CHECKLIST_TAG = os.environ.get("CHECKLIST_TAG", "[Z]")
 
 BASE = "https://api.trello.com/1"
@@ -203,30 +200,6 @@ def trello_get(path, params=None):
 
     r.raise_for_status()
     return r.json()
-
-
-def target_list_id_for_card(card_info):
-    """Resolve a same-board ToDo list for supported production boards."""
-
-    def board_short_link(board_id):
-        board_info = trello_get(
-            f"/boards/{board_id}", {"fields": "shortLink"}
-        )
-        return board_info.get("shortLink")
-
-    def list_board_id(list_id):
-        list_info = trello_get(
-            f"/lists/{list_id}", {"fields": "idBoard"}
-        )
-        return list_info.get("idBoard")
-
-    return resolve_target_list_id(
-        card_info,
-        BOARD_CONFIG,
-        BOARD_TARGET_LISTS,
-        board_short_link,
-        list_board_id,
-    )
 
 
 def trello_post(path, params=None):
@@ -315,21 +288,6 @@ def get_microsoft_access_token():
     return r.json()["access_token"]
 
 
-def graph_get(path, access_token, params=None):
-    r = requests.get(
-        f"{GRAPH_BASE}{path}",
-        headers={"Authorization": f"Bearer {access_token}"},
-        params=params or {},
-        timeout=20
-    )
-
-    if not r.ok:
-        print("GRAPH GET ERROR:", r.status_code, r.text)
-
-    r.raise_for_status()
-    return r.json()
-
-
 def graph_post(path, access_token, payload):
     r = requests.post(
         f"{GRAPH_BASE}{path}",
@@ -394,236 +352,9 @@ def todo_due_payload(trello_due):
     }
 
 
-def todo_task_exists(access_token, title):
-    data = graph_get(
-        f"/me/todo/lists/{TODO_LIST_ID}/tasks",
-        access_token,
-        params={"$top": 100}
-    )
-
-    for task in data.get("value", []):
-        if task.get("title", "").strip().lower() == title.strip().lower():
-            return True
-
-    return False
-
-
-def create_todo_task(item_name, original_item_name, card_info, matching_cards):
-    if not microsoft_enabled():
-        print("TODO SKIP: Microsoft To Do is not configured")
-        return None
-
-    title = TODO_TASK_TITLE_TEMPLATE.format(
-        item=item_name,
-        card=card_info["name"],
-        original_item=original_item_name
-    )
-
-    found_text = ", ".join(matching_cards) if matching_cards else "nenajdene"
-    body = (
-        "Vytvorene automaticky z Trello checklist polozky.\n\n"
-        f"Povodna karta: {card_info['name']}\n"
-        f"Odkaz na povodnu kartu: {card_info['shortUrl']}\n\n"
-        f"Povodna checklist polozka: {original_item_name}\n\n"
-        f"Najdene v kartach:\n{found_text}"
-    )
-
-    access_token = get_microsoft_access_token()
-
-    if todo_task_exists(access_token, title):
-        print("TODO SKIP existing task:", title)
-        return None
-
-    task = graph_post(
-        f"/me/todo/lists/{TODO_LIST_ID}/tasks",
-        access_token,
-        {
-            "title": title,
-            "body": {
-                "content": body,
-                "contentType": "text"
-            }
-        }
-    )
-    print("TODO TASK CREATED:", task.get("id"), task.get("title"))
-    return task
-
-
 @app.route("/api/sync-<project>-microsoft-todo", methods=["POST"])
 def sync_project_microsoft_todo(project):
-    if request.headers.get("X-Microsoft-Sync-Key") != "dunaj-ms-todo-sync-19jul-84c2f1a7":
-        return jsonify({"error": "forbidden"}), 403
-    if not microsoft_enabled():
-        return jsonify({"error": "Microsoft To Do is not configured"}), 503
-
-    projects = {
-        "dunaj": {"board": "qCPeWA3e", "name": "Dunaj"},
-        "riverdale": {"board": "CzuD55PR", "name": "Riverdale"},
-        "dok4": {"board": "lzNy4AtY", "name": "DOK4"},
-    }
-    config = projects.get(project.casefold())
-    if not config:
-        return jsonify({"error": "unknown project"}), 404
-
-    # Optional rolling window: today and the following days in Bratislava.
-    # Omitting days preserves the existing full-list synchronization.
-    days_raw = request.args.get("days")
-    window = None
-    if days_raw is not None:
-        if not re.fullmatch(r"[0-9]{1,2}", days_raw) or not 1 <= int(days_raw) <= 31:
-            return jsonify({"error": "days must be an integer from 1 to 31"}), 400
-        first_day = datetime.now(ZoneInfo("Europe/Bratislava")).date()
-        window = (first_day, first_day + timedelta(days=int(days_raw) - 1))
-
-    lists = trello_get(f"/boards/{config['board']}/lists", {
-        "fields": "id,name,closed", "filter": "open"
-    })
-    todo_list = next((item for item in lists if item.get("name", "").strip().casefold() == "todo"), None)
-    if not todo_list:
-        return jsonify({"error": f"{config['name']} ToDo list not found"}), 404
-    cards = trello_get(f"/lists/{todo_list['id']}/cards", {
-        "fields": "id,name,desc,due,dueComplete,shortUrl,closed,pos", "filter": "open", "limit": 1000
-    })
-    total_cards = len(cards)
-    if window:
-        selected = []
-        for card in cards:
-            if card.get("closed") or card.get("dueComplete") or not card.get("due"):
-                continue
-            try:
-                due = datetime.fromisoformat(card["due"].replace("Z", "+00:00"))
-                if due.tzinfo is None:
-                    continue
-                local_date = due.astimezone(ZoneInfo("Europe/Bratislava")).date()
-            except (ValueError, TypeError):
-                continue
-            if window[0] <= local_date <= window[1]:
-                selected.append({**card, "due": local_date.isoformat() + "T12:00:00"})
-        cards = selected
-    cards.sort(key=lambda card: (card.get("name", "").casefold(), card.get("id", "")))
-
-    try:
-        access_token = get_microsoft_access_token()
-        tasks = graph_get_all(
-            f"/me/todo/lists/{TODO_LIST_ID}/tasks", access_token
-        )
-    except requests.HTTPError as exc:
-        response = exc.response
-        return jsonify({"error": "Microsoft Graph request failed",
-                        "status_code": response.status_code if response is not None else None,
-                        "details": (response.text[:2000] if response is not None else str(exc))}), 502
-    tasks_by_title = {}
-    for task in tasks:
-        tasks_by_title.setdefault(task.get("title", "").strip().casefold(), []).append(task)
-
-    plans = []
-    for card in cards:
-        title_matches = tasks_by_title.get(card["name"].strip().casefold(), [])
-        if window:
-            # Names alone can collide across projects in the shared To Do list.
-            title_matches = [task for task in title_matches if
-                             f"SYNC PROJECT: {config['name']}\n" in
-                             (task.get("body") or {}).get("content", "").replace("\r\n", "\n")]
-        url_matches = [task for task in tasks
-                       if card["shortUrl"] in (task.get("body") or {}).get("content", "")]
-        matches = url_matches or title_matches
-        desired_due = todo_due_payload(card.get("due"))
-        desired_date = card.get("due", "")[:10] if card.get("due") else ""
-        desired_body = (
-            "Synchronizované automaticky z Trello karty rekvizity.\n\n"
-            f"Trello: {card['shortUrl']}\n\n{card.get('desc', '')}"
-        )[:24000]
-        desired_body = (
-            f"SYNC PROJECT: {config['name']}\n"
-            f"SYNC DUE DATE: {desired_date or 'NONE'}\n\n"
-            + desired_body
-        )[:24000]
-        primary = matches[0] if matches else None
-        changes = {}
-        completed = bool(primary and primary.get("status") == "completed")
-        if primary and not (window and completed):
-            current_body = (primary.get("body") or {}).get("content", "")
-            desired_due_marker = desired_date or "NONE"
-            due_marker_present = bool(re.search(
-                r"SYNC DUE DATE:\s*" + re.escape(desired_due_marker) + r"(?:\s|$)",
-                current_body, flags=re.I,
-            ))
-            # Graph may normalize text bodies on write. The Trello URL is the
-            # stable sync identity, so do not rewrite an already linked body.
-            if card["shortUrl"] not in current_body or not due_marker_present:
-                changes["body"] = {"content": desired_body, "contentType": "text"}
-            if not due_marker_present:
-                changes["dueDateTime"] = desired_due if desired_date else None
-        plans.append({
-            "card": card, "task": primary, "changes": changes,
-            "duplicate_tasks": matches[1:], "desired_due": desired_due,
-            "desired_body": desired_body,
-            "completed": completed,
-        })
-
-    summary = {
-        "project": config["name"],
-        "trello_cards": len(cards), "microsoft_tasks": len(tasks),
-        "matched": sum(1 for plan in plans if plan["task"]),
-        "to_create": sum(1 for plan in plans if not plan["task"]),
-        "to_update": sum(1 for plan in plans if plan["task"] and plan["changes"]),
-        "unchanged": sum(1 for plan in plans if plan["task"] and not plan["changes"]),
-        "duplicate_exact_titles": sum(len(plan["duplicate_tasks"]) for plan in plans),
-        "without_due": sum(1 for card in cards if not card.get("due")),
-    }
-    if window:
-        summary.update({
-            "window_start": window[0].isoformat(), "window_end": window[1].isoformat(),
-            "timezone": "Europe/Bratislava", "total_trello_cards": total_cards,
-            "completed_preserved": sum(1 for plan in plans if plan["completed"]),
-        })
-    mode = request.args.get("mode", "dry-run")
-    if mode == "dry-run":
-        return jsonify({"status": "dry-run", **summary, "sample": [{
-            "title": plan["card"]["name"], "trello_due": (plan["card"].get("due") or "")[:10] or None,
-            "action": "create" if not plan["task"] else ("update" if plan["changes"] else "unchanged"),
-            "fields": sorted(plan["changes"]), "duplicates": len(plan["duplicate_tasks"]),
-            "trello_url": plan["card"]["shortUrl"],
-            "completed": plan["completed"],
-        } for plan in plans[:30]]})
-    if mode != "apply":
-        return jsonify({"error": "invalid mode"}), 400
-
-    actionable = [plan for plan in plans if not plan["task"] or plan["changes"]]
-    start = max(0, int(request.args.get("start", "0")))
-    limit = min(25, max(1, int(request.args.get("limit", "15"))))
-    batch = actionable[start:start + limit]
-    created = []; updated = []; errors = []
-    for plan in batch:
-        card = plan["card"]
-        try:
-            if plan["task"]:
-                task = graph_patch(
-                    f"/me/todo/lists/{TODO_LIST_ID}/tasks/{plan['task']['id']}",
-                    access_token, plan["changes"]
-                )
-                updated.append({"title": task.get("title"), "due": (task.get("dueDateTime") or {}).get("dateTime")})
-            else:
-                payload = {
-                    "title": card["name"],
-                    "body": {"content": (
-                        "Synchronizované automaticky z Trello karty rekvizity.\n\n"
-                        f"Trello: {card['shortUrl']}\n\n{card.get('desc', '')}"
-                    )[:24000], "contentType": "text"},
-                }
-                payload["body"] = {
-                    "content": plan["desired_body"],
-                    "contentType": "text",
-                }
-                if plan["desired_due"]:
-                    payload["dueDateTime"] = plan["desired_due"]
-                task = graph_post(f"/me/todo/lists/{TODO_LIST_ID}/tasks", access_token, payload)
-                created.append({"title": task.get("title"), "due": (task.get("dueDateTime") or {}).get("dateTime")})
-        except Exception as exc:
-            errors.append({"title": card["name"], "error": str(exc)})
-    return jsonify({"status": "applied", **summary, "actionable": len(actionable),
-                    "processed": len(batch), "created": created, "updated": updated,
-                    "errors": errors, "remaining": max(0, len(actionable) - start - len(batch))})
+    return jsonify({"error": "legacy Trello ToDo sync retired"}), 410
 
 
 @app.route("/api/sync-<project>-continuity-registry", methods=["POST"])
@@ -1404,12 +1135,6 @@ def remove_project_meeting_placeholders(project):
                     "errors": errors, "remaining": max(0, len(matches) - len(batch))})
 
 
-def get_card(card_id):
-    return trello_get(f"/cards/{card_id}", {
-        "fields": "name,idList,idBoard,shortUrl,desc,due"
-    })
-
-
 def create_card(list_id, name, desc=""):
     return trello_post_body("/cards", {
         "idList": list_id,
@@ -1430,26 +1155,6 @@ def card_exists_in_list(list_id, card_name):
             return True
 
     return False
-
-
-def find_todo_cards_by_prop(list_id, prop_key):
-    cards = trello_get(f"/lists/{list_id}/cards", {
-        "fields": "id,name,desc,due,shortUrl,pos", "filter": "open", "limit": 1000
-    })
-    matches = []
-    for card in cards:
-        desc = card.get("desc", "")
-        source = None
-        marker_match = re.search(r"\*\*REKVIZITA:\*\*\s*(.+)", desc, flags=re.I)
-        if marker_match:
-            source = marker_match.group(1).strip()
-        if not source:
-            old_match = re.search(r"Pôvodná checklist položka:\s*(.*?)(?:\n\n|$)", desc, flags=re.S | re.I)
-            source = old_match.group(1).strip() if old_match else re.split(r"\s+-\s+(?=\d{1,2}/)", card["name"], maxsplit=1)[0]
-        key, _ = canonical_prop(source)
-        if key == prop_key:
-            matches.append(card)
-    return sorted(matches, key=lambda card: card.get("pos", 0))
 
 
 def normalize_item_name(text):
@@ -1550,53 +1255,6 @@ def add_scene_to_prop_marker(desc, prop_display, card_info, checklist_item, curr
         marker = re.sub(r"\*\*NAJSKORŠÍ OBRAZ:\*\*.*", f"**NAJSKORŠÍ OBRAZ:** {scene_id}", marker, count=1)
         marker = re.sub(r"\*\*DUE DATE:\*\*.*", f"**DUE DATE:** {new_due[:10]}", marker, count=1)
     return marker
-
-
-def find_cards_with_exact_item(search_term, board_id, exclude_card_id=None):
-    print("SEARCH TERM:", search_term)
-    matching_cards = []
-    search_norm = normalize_item_name(search_term)
-
-    params = {
-        "fields": "name",
-        "checklists": "all",
-        "checklist_fields": "all",
-        "limit": 1000
-    }
-
-    try:
-        cards = trello_get(f"/boards/{board_id}/cards", params)
-        print(f"CARDS LOADED FROM BOARD: {len(cards)}")
-    except Exception as e:
-        print(f"ERROR loading cards from board: {str(e)}")
-        return []
-
-    for card in cards:
-        card_id = card["id"]
-        card_name = card["name"]
-
-        if exclude_card_id and card_id == exclude_card_id:
-            continue
-
-        checklists = card.get("checklists", [])
-        found_on_card = False
-
-        for checklist in checklists:
-            for item in checklist.get("checkItems", []):
-                item_name = item.get("name", "")
-
-                if normalize_item_name(item_name) == search_norm:
-                    print(f"MATCH FOUND IN CARD: {card_name}")
-                    matching_cards.append(card_name)
-                    found_on_card = True
-                    break
-
-            if found_on_card:
-                break
-
-    print("FINAL MATCHING CARDS:", matching_cards)
-    return matching_cards
-
 
 
 ROOT = Path(__file__).parent.resolve()
@@ -2232,6 +1890,12 @@ def home():
 @app.route("/trello-webhook", methods=["HEAD"])
 def trello_head():
     return "", 200
+
+
+@app.route("/trello-webhook", methods=["POST"])
+def trello_webhook():
+    # Acknowledge deliveries from existing Trello subscriptions after retirement.
+    return jsonify({"status": "ignored", "reason": "tagged checklist sync retired"}), 200
 
 
 @app.route("/api/create-riverdale-workflow-test-v2", methods=["POST"])
@@ -4762,267 +4426,11 @@ def dunaj_props_inventory():
 @app.route("/api/dunaj-z-items", methods=["GET"])
 def dunaj_z_items():
     return jsonify({"error": "endpoint disabled"}), 410
-    if request.headers.get("X-Inventory-Key") != "dunaj-props-inventory-2bc741e9":
-        return jsonify({"error": "forbidden"}), 403
-    list_id = request.args.get("idList", "").strip()
-    if not list_id:
-        return jsonify({"error": "idList required"}), 400
-    board_list = trello_get(f"/lists/{list_id}", {"fields": "id,name,idBoard,closed"})
-    board = trello_get("/boards/qCPeWA3e", {"fields": "id"})
-    if board_list.get("idBoard") != board["id"]:
-        return jsonify({"error": "wrong board"}), 400
-    cards = trello_get(f"/lists/{list_id}/cards", {
-        "fields": "id,name,desc,due,shortUrl,closed", "filter": "open", "limit": 1000,
-        "checklists": "all", "checklist_fields": "name",
-    })
-    occurrences = []
-    scene_cards = 0
-    for card in cards:
-        match = re.match(r"^\s*([0-9]{1,2})\s*/\s*([0-9]+[A-Z]*)(?:\.|\s|$)", card.get("name", ""), re.I)
-        if not match:
-            continue
-        scene_cards += 1
-        scene_id = normalize_scene_id(match.group(1), match.group(2))
-        for checklist in card.get("checklists", []):
-            for item in checklist.get("checkItems", []):
-                item_name = item.get("name", "").strip()
-                if CHECKLIST_TAG.lower() not in item_name.lower():
-                    continue
-                occurrences.append({
-                    "item": item_name, "clean": normalize_item_name(item_name),
-                    "scene_id": scene_id, "card_name": card["name"], "url": card["shortUrl"],
-                    "due": card.get("due"), "list": board_list["name"],
-                    "context": card.get("desc", "")[:3000],
-                })
-    return jsonify({"list": board_list["name"], "cards": len(cards),
-                    "scene_cards": scene_cards, "occurrences": occurrences,
-                    "occurrences_count": len(occurrences)})
 
 
 @app.route("/api/sync-<project>-prop-cards", methods=["POST"])
 def sync_project_prop_cards(project):
-    if request.headers.get("X-Prop-Sync-Key") != "dunaj-props-sync-7f32b861":
-        return jsonify({"error": "forbidden"}), 403
-
-    board_refs = {"dunaj": "qCPeWA3e", "riverdale": "CzuD55PR", "dok4": "lzNy4AtY"}
-    board_ref = board_refs.get(project.casefold())
-    if not board_ref:
-        return jsonify({"error": "unknown project"}), 404
-    board = trello_get(f"/boards/{board_ref}", {"fields": "id,name,url"})
-    lists = trello_get(f"/boards/{board['id']}/lists", {"fields": "id,name,pos,closed", "filter": "open"})
-    todo_list = next((item for item in lists if item["name"].strip().lower() == "todo"), None)
-    if not todo_list:
-        return jsonify({"error": "ToDo list not found"}), 404
-
-    scene_cards_by_id = {}
-    prop_groups = {}
-    scanned_scene_cards = 0
-    tagged_occurrences = 0
-    for board_list in lists:
-        folded_list_name = unicodedata.normalize("NFKD", board_list["name"])
-        folded_list_name = "".join(char for char in folded_list_name
-                                   if not unicodedata.combining(char)).upper()
-        if "NATOC" in folded_list_name or board_list["id"] == todo_list["id"]:
-            continue
-        cards = trello_get(f"/lists/{board_list['id']}/cards", {
-            "fields": "id,name,desc,due,dueComplete,shortUrl,closed,idList", "filter": "open", "limit": 1000,
-            "checklists": "all", "checklist_fields": "name",
-        })
-        for card in cards:
-            match = re.match(r"^\s*([0-9]{1,2})\s*/\s*([0-9]+[A-Z]*)(?:\.|\s|$)", card.get("name", ""), re.I)
-            if not match:
-                continue
-            scene_id = normalize_scene_id(match.group(1), match.group(2))
-            scanned_scene_cards += 1
-            current = scene_cards_by_id.get(scene_id)
-            if not current or (not current.get("due") and card.get("due")):
-                scene_cards_by_id[scene_id] = card
-            for checklist in card.get("checklists", []):
-                for item in checklist.get("checkItems", []):
-                    raw_item = item.get("name", "").strip()
-                    if CHECKLIST_TAG.lower() not in raw_item.lower():
-                        continue
-                    key, display = canonical_prop(raw_item)
-                    if not key or key in {"test", "x"}:
-                        continue
-                    tagged_occurrences += 1
-                    group = prop_groups.setdefault(key, {"display": display, "occurrences": [], "refs": set()})
-                    if len(display) < len(group["display"]):
-                        group["display"] = display
-                    group["occurrences"].append({
-                        "scene_id": scene_id, "card": card, "item": tagged_prop_text(raw_item),
-                    })
-                    for episode, scene in re.findall(r"\b(\d{1,2})\s*/\s*(\d+[A-Z]*)\b", raw_item, flags=re.I):
-                        ref = normalize_scene_id(episode, scene)
-                        if ref:
-                            group["refs"].add(ref)
-
-    todo_cards = trello_get(f"/lists/{todo_list['id']}/cards", {
-        "fields": "id,name,desc,due,shortUrl,closed,pos", "filter": "open", "limit": 1000
-    })
-    todo_by_key = {}
-    for card in todo_cards:
-        desc = card.get("desc", "")
-        match = re.search(r"Pôvodná checklist položka:\s*(.*?)(?:\n\n|$)", desc, flags=re.S | re.I)
-        source_text = match.group(1).strip() if match else re.split(r"\s+-\s+(?=\d{1,2}/)", card["name"], maxsplit=1)[0]
-        key, _ = canonical_prop(source_text)
-        if key:
-            todo_by_key.setdefault(key, []).append(card)
-
-    plans = []
-    for key, group in prop_groups.items():
-        linked = {}
-        contexts = {}
-        for occurrence in group["occurrences"]:
-            linked[occurrence["scene_id"]] = occurrence["card"]
-            contexts.setdefault(occurrence["scene_id"], set()).add(occurrence["item"])
-        for ref in group["refs"]:
-            if ref in scene_cards_by_id:
-                linked.setdefault(ref, scene_cards_by_id[ref])
-        ordered_scenes = sorted(linked.items(), key=lambda pair: (
-            pair[1].get("due") or "9999-12-31", pair[0]
-        ))
-        earliest = next(((scene_id, card) for scene_id, card in ordered_scenes if card.get("due")),
-                        ordered_scenes[0] if ordered_scenes else (None, None))
-        existing = sorted(todo_by_key.get(key, []), key=lambda card: card.get("pos", 0))
-        plans.append({
-            "key": key, "display": group["display"], "linked": ordered_scenes,
-            "contexts": contexts, "earliest_scene": earliest[0], "earliest_card": earliest[1],
-            "existing": existing,
-        })
-    plans.sort(key=lambda item: item["display"].lower())
-
-    marker_start = "<!-- DUNAJ-PROP-SYNC:START -->"
-    marker_end = "<!-- DUNAJ-PROP-SYNC:END -->"
-    for plan in plans:
-        earliest_scene = plan["earliest_scene"] or "bez dátumu"
-        earliest_card = plan["earliest_card"]
-        desired_due = earliest_card.get("due") if earliest_card else None
-        lines = [
-            marker_start,
-            "Vytvorené a synchronizované automaticky z obrazových kariet.", "",
-            f"**REKVIZITA:** {plan['display']}",
-            f"**NAJSKORŠÍ OBRAZ:** {earliest_scene}",
-            f"**DUE DATE:** {(desired_due or 'nenastavený')[:10]}", "",
-            "**OBRAZY, ODKAZY A KONTEXT:**",
-        ]
-        for scene_id, scene_card in plan["linked"]:
-            date_text = (scene_card.get("due") or "")[:10] or "bez dátumu"
-            lines.append(f"- [{scene_id} — {scene_card['name']}]({scene_card['shortUrl']}) — {date_text}")
-            for context in sorted(plan["contexts"].get(scene_id, set())):
-                lines.append(f"  - Akcia/kontext: {context}")
-        lines.extend(["", "**NÁJDENÁ KONTINUITA V ĎALŠÍCH OBRAZOCH:**",
-                      ", ".join(scene_id for scene_id, _ in plan["linked"]) or "nenájdená", marker_end])
-        synced = "\n".join(lines)
-        primary = plan["existing"][0] if plan["existing"] else None
-        changes = {}
-        desired_desc = synced
-        if primary:
-            old_desc = primary.get("desc", "")
-            if marker_start in old_desc and marker_end in old_desc:
-                pattern = re.escape(marker_start) + r".*?" + re.escape(marker_end)
-                desired_desc = re.sub(pattern, lambda _: synced, old_desc, count=1, flags=re.S)
-            elif old_desc:
-                desired_desc = synced + "\n\n---\n\n**PÔVODNÝ ZÁZNAM / RUČNÉ POZNÁMKY:**\n\n" + old_desc
-            if desired_desc != old_desc:
-                changes["desc"] = desired_desc
-            current_due = primary.get("due") or None
-            if (current_due or "")[:10] != (desired_due or "")[:10]:
-                changes["due"] = desired_due or ""
-        plan.update({"desired_desc": desired_desc, "desired_due": desired_due,
-                     "changes": changes})
-
-    summary = {
-        "board": board["name"], "scene_cards_scanned": scanned_scene_cards,
-        "tagged_occurrences": tagged_occurrences, "unique_props": len(plans),
-        "todo_cards_before": len(todo_cards),
-        "to_create": sum(1 for item in plans if not item["existing"]),
-        "to_update": sum(1 for item in plans if item["existing"] and item["changes"]),
-        "unchanged": sum(1 for item in plans if item["existing"] and not item["changes"]),
-        "duplicates_to_archive": sum(max(0, len(item["existing"]) - 1) for item in plans),
-        "without_due": sum(1 for item in plans if not item["earliest_card"] or not item["earliest_card"].get("due")),
-    }
-    matched_todo_ids = {card["id"] for item in plans for card in item["existing"]}
-    unmatched_todo = [card for card in todo_cards if card["id"] not in matched_todo_ids]
-    mode = request.args.get("mode", "dry-run")
-    if mode == "dry-run":
-        return jsonify({"status": "dry-run", **summary,
-                        "missing_card_sample": [{"key": item["key"], "prop": item["display"],
-                                                 "earliest_scene": item["earliest_scene"]}
-                                                for item in plans if not item["existing"]][:30],
-                        "unmatched_todo_sample": [{"id": card["id"], "name": card["name"],
-                                                   "url": card["shortUrl"], "due": card.get("due")}
-                                                  for card in unmatched_todo[:30]],
-                        "sample": [{
-            "prop": item["display"], "scenes": [scene_id for scene_id, _ in item["linked"]],
-            "earliest_scene": item["earliest_scene"],
-            "current_due": item["existing"][0].get("due") if item["existing"] else None,
-            "desired_due": item["desired_due"],
-            "action": "create" if not item["existing"] else ("update" if item["changes"] else "unchanged"),
-            "fields": sorted(item["changes"]),
-            "existing_cards": [card["name"] for card in item["existing"]],
-        } for item in plans[:40]]}), 200
-
-    if mode == "archive-unmatched-auto":
-        archived = []
-        skipped = []
-        for card in unmatched_todo:
-            if "Vytvorené automaticky z checklist položky." not in card.get("desc", ""):
-                skipped.append({"id": card["id"], "name": card["name"]})
-                continue
-            trello_put_body(f"/cards/{card['id']}", {"closed": "true"})
-            archived.append({"id": card["id"], "name": card["name"]})
-        return jsonify({"status": "unmatched-auto-archived", "archived": archived,
-                        "archived_count": len(archived), "skipped": skipped})
-
-    if mode != "apply":
-        return jsonify({"error": "invalid mode"}), 400
-    start = max(0, int(request.args.get("start", "0")))
-    limit = min(25, max(1, int(request.args.get("limit", "15"))))
-    apply_plans = ([item for item in plans if not item["existing"]]
-                   if request.args.get("only_missing") == "1"
-                   else [item for item in plans
-                         if not item["existing"] or item["changes"] or len(item["existing"]) > 1])
-    batch = apply_plans[start:start + limit]
-    created = []; updated = []; archived = []; errors = []
-    for plan in batch:
-        earliest_card = plan["earliest_card"]
-        primary = plan["existing"][0] if plan["existing"] else None
-        if primary:
-            try:
-                if plan["changes"]:
-                    trello_put_body(f"/cards/{primary['id']}", plan["changes"])
-                    updated.append(primary["id"])
-            except Exception as exc:
-                errors.append({"prop": plan["display"], "error": str(exc)})
-                continue
-        else:
-            if not earliest_card:
-                errors.append({"prop": plan["display"], "error": "no linked scene card"})
-                continue
-            payload = {
-                "idList": todo_list["id"],
-                "name": f"{plan['display']} - {earliest_card['name']}",
-                "desc": plan["desired_desc"], "pos": "bottom",
-            }
-            if earliest_card.get("due"):
-                payload["due"] = earliest_card["due"]
-            try:
-                result = trello_post_body("/cards", payload)
-                created.append(result["id"])
-            except Exception as exc:
-                errors.append({"prop": plan["display"], "error": str(exc)})
-                continue
-        for duplicate in plan["existing"][1:]:
-            try:
-                trello_put_body(f"/cards/{duplicate['id']}", {"closed": "true"})
-                archived.append(duplicate["id"])
-            except Exception as exc:
-                errors.append({"prop": plan["display"], "error": f"archive duplicate: {exc}"})
-    return jsonify({"status": "applied", **summary, "start": start, "batch": len(batch),
-                    "remaining": max(0, len(apply_plans) - start - len(batch)),
-                    "created": len(created), "updated": len(updated), "archived": len(archived),
-                    "errors_count": len(errors), "errors": errors[:20]})
+    return jsonify({"error": "tagged checklist sync retired"}), 410
 
 
 @app.route("/api/setup-dunaj-meeting-workflow", methods=["POST"])
@@ -5177,141 +4585,6 @@ def setup_dunaj_meeting_workflow():
                         "errors_count": len(errors), "errors": errors[:20]})
 
     return jsonify({"error": "invalid mode"}), 400
-
-
-@app.route("/trello-webhook", methods=["POST"])
-def trello_webhook():
-    data = request.json
-    print("RAW DATA:", data)
-
-    if not data or "action" not in data:
-        return jsonify({"status": "ignored", "reason": "no action"}), 200
-
-    action = data["action"]
-    action_type = action.get("type", "")
-    action_id = action.get("id")
-
-    print("ACTION TYPE:", action_type)
-    print("ACTION ID:", action_id)
-
-    if not action_id:
-        return jsonify({"status": "ignored", "reason": "missing action id"}), 200
-
-    if action_id in processed_actions:
-        print("SKIP duplicate action:", action_id)
-        return jsonify({"status": "ignored", "reason": "duplicate action"}), 200
-
-    if action_type not in ["createCheckItem", "updateCheckItem"]:
-        return jsonify({"status": "ignored", "reason": f"unsupported action {action_type}"}), 200
-
-    if action_type == "updateCheckItem":
-        old = action.get("data", {}).get("old", {})
-        if "name" not in old:
-            return jsonify({"status": "ignored", "reason": "not a name change"}), 200
-
-    action_data = action.get("data", {})
-    card = action_data.get("card")
-    checkitem = action_data.get("checkItem")
-
-    if not card or not checkitem:
-        return jsonify({"status": "ignored", "reason": "missing card or checkitem"}), 200
-
-    card_id = card["id"]
-    checkitem_name = checkitem.get("name", "").strip()
-
-    if not checkitem_name:
-        return jsonify({"status": "ignored", "reason": "empty checkitem name"}), 200
-
-    try:
-        card_info = get_card(card_id)
-    except Exception as e:
-        return jsonify({"status": "error", "reason": f"failed to load card: {str(e)}"}), 500
-
-    target_list_id = target_list_id_for_card(card_info)
-    if not target_list_id:
-        print("IGNORED: unsupported board", card_info.get("idBoard"))
-        return jsonify({"status": "ignored", "reason": "card not on supported board"}), 200
-
-    item_lower = checkitem_name.lower()
-    tag_lower = CHECKLIST_TAG.lower()
-
-    print("ITEM:", checkitem_name)
-    print("CHECKLIST TAG:", CHECKLIST_TAG)
-
-    if tag_lower not in item_lower:
-        return jsonify({"status": "ignored", "reason": "no matching tag"}), 200
-
-    clean_name = normalize_item_name(checkitem_name)
-    print("CLEAN NAME:", clean_name)
-
-    if not clean_name:
-        return jsonify({"status": "ignored", "reason": "empty clean name"}), 200
-
-    try:
-        prop_key, prop_display = canonical_prop(checkitem_name)
-        new_card_name = f"{prop_display} - {card_info['name']}"
-
-        matching_cards = find_cards_with_exact_item(
-            clean_name,
-            card_info["idBoard"],
-            exclude_card_id=card_id
-        )
-
-        if matching_cards:
-            found_text = ", ".join(matching_cards)
-        else:
-            found_text = "nenájdené"
-
-        new_card_desc = build_prop_sync_marker(prop_display, card_info, checkitem_name)
-
-        existing_props = find_todo_cards_by_prop(target_list_id, prop_key)
-        if existing_props:
-            primary = existing_props[0]
-            old_desc = primary.get("desc", "")
-            payload = {"desc": add_scene_to_prop_marker(
-                old_desc, prop_display, card_info, checkitem_name, primary.get("due")
-            )}
-            current_due = card_info.get("due")
-            if current_due and (not primary.get("due") or current_due < primary["due"]):
-                payload["due"] = current_due
-            if payload:
-                trello_put_body(f"/cards/{primary['id']}", payload)
-            for duplicate in existing_props[1:]:
-                trello_put_body(f"/cards/{duplicate['id']}", {"closed": "true"})
-            print("UPDATED existing prop card:", primary["name"])
-        else:
-            create_payload = {"idList": target_list_id, "name": new_card_name,
-                              "desc": new_card_desc, "pos": "bottom"}
-            if card_info.get("due"):
-                create_payload["due"] = card_info["due"]
-            created_card = trello_post_body("/cards", create_payload)
-            print("CARD CREATED:", created_card)
-
-    except Exception as e:
-        print("CARD ERROR:", repr(e))
-        return jsonify({"status": "error", "reason": f"card failed: {str(e)}"}), 500
-
-    todo_status = "skipped"
-    try:
-        todo_task = create_todo_task(
-            clean_name,
-            checkitem_name,
-            card_info,
-            matching_cards
-        )
-        if todo_task:
-            todo_status = "created"
-        elif microsoft_enabled():
-            todo_status = "already_exists_or_skipped"
-        else:
-            todo_status = "not_configured"
-
-    except Exception as e:
-        todo_status = "error"
-        print("TODO ERROR:", repr(e))
-
-    processed_actions.add(action_id)
-    return jsonify({"status": "ok", "mode": "card_and_todo", "todo": todo_status}), 200
 
 
 @app.route("/api/repair-dok4-returned-card-date", methods=["POST"])

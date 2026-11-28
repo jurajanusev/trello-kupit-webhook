@@ -47,8 +47,7 @@ volá **Čierny Kameň**; názov boardu sa bez osobitného pokynu nemení.
   položky. Automatizácia najprv vyrieši jednu master identitu, nevytvorí
   companion riadok, pridá masteru label `Nadväzná rekvizita` a obnoví jeho
   automatický zoznam výskytov. Nejasný alebo zložený riadok sa nemení a dostane
-  otázku. Značka `[z]` sa spracúva iba v osobitnom výslovne autorizovanom ToDo
-  behu; ostatné migrácie ju chránia kontrolným súčtom a nemenia jej text.
+  otázku. Existujúca značka `[z]` sa chráni pri migráciách checklistov.
 - Registry-linked položka `REKVIZITY` používa Markdown tvar
   `<n> **Kanonický názov** — *kontext | TU: stav | → obraz* | KARTA: URL`.
   `<n>` a technický suffix zostávajú mimo zvýraznenia; bez kontextu sa použije
@@ -140,17 +139,6 @@ Tento postup sa pouziva pre projekty Dunaj, DOK 4 a Riverdale:
 - Karty sa presunu do datovych zoznamov a zoradia podla poradia dna. Retake sa moze vratit aj zo zoznamu natocenych a vtedy sa `dueComplete` nastavi na `false`.
 - Datove zoznamy sa zoradia chronologicky hned za hlavnym zoznamom serialu.
 - Zaverecna kontrola musi potvrdit pocet najdenych kariet, nulove duplicity a nulovy pocet zostavajucich presunov; vsetky jednorazove endpointy sa potom vypnu.
-- Po kazdej uspesnej aktualizacii planu sa rekvizitove karty povinne synchronizuju do Microsoft To Do podla pravidiel v casti `Microsoft To Do`.
-
-### ToDo rekvizity oznacene `[z]`
-
-- Jedna fyzicka rekvizita ma v zozname `ToDo` presne jednu aktivnu kartu, aj ked sa objavuje vo viacerych obrazoch.
-- Nazov zachovava format `nazov rekvizity - karta najskorsieho obrazu`.
-- Technicke znacky `[z]`, `[H]`, `[S]`, cisla kontinuity a text `nadv.` nie su sucastou identity rekvizity; zostavaju ako kontext v popise.
-- Popis obsahuje klikatelne odkazy na vsetky najdene obrazove karty, povodny text polozky ako akciu/kontext a zoznam kontinuity.
-- Due date je datum najskorsieho naplanovaneho obrazu, v ktorom rekvizita hra. Ak obraz este nema datum, karta ostane bez due date do dalsej aktualizacie planu.
-- Webhook pri novom `[z]` najprv hlada existujucu kartu podla normalizovaneho nazvu. Ak ju najde, doplni obraz a podla potreby posunie due date na skorsi termin; nevytvori novu kartu.
-- Pri cisteni sa archivuju iba overene automaticke duplicity. Rucne karty a rucne poznamky sa zachovavaju.
 
 ### Poznamky z porady
 
@@ -159,8 +147,7 @@ Tento postup sa pouziva pre projekty Dunaj, DOK 4 a Riverdale:
 - Aktualizacia po porade nespracovava iba `POZNÁMKY Z PORADY`. Prejde vsetky checklisty obrazovej karty, vratane `REKVIZITY`, `SET`, `POZNÁMKY Z PORADY`, `INFO Z NATÁČANIA`, `LEKÁRSKA PRÍPRAVA` a dalsich projektovych checklistov.
 - Kazda polozka sa interpretuje podla nazvu checklistu, textu, stavu zaskrtnutia a konkretnej obrazovej karty. Zmeny sa porovnaju s existujucim stavom, aby sa uz spracovane polozky nevykonali druhykrat.
 - Synchronizacia po porade najprv zobrazi dry-run po jednotlivych checklistoch; nejednoznacne volne poznamky oznaci na potvrdenie.
-- Zmeny sa zapisu do obrazovej karty, registra kontinuity a podla potreby do Trello ToDo a Microsoft To Do. Checklisty a rucne poznamky sa pri synchronizacii neprepisuju ani nemazu.
-- Po zapracovani porady sa najprv aktualizuju zlucene Trello ToDo karty a potom Microsoft To Do.
+- Zmeny sa zapisu do obrazovej karty a registra kontinuity. Checklisty a rucne poznamky sa pri synchronizacii neprepisuju ani nemazu.
 - Potvrdene jednoznacne polozky z `INFO Z PORADY` a `INFO Z NATACANIA` sa na
   karte eviduju v ohranicenom automatickom bloku v casti `RUCNE DOPLNENIA`.
   Povodna checklistova polozka, jej stav, poradie a text zostavaju bez zmeny.
@@ -168,14 +155,10 @@ Tento postup sa pouziva pre projekty Dunaj, DOK 4 a Riverdale:
   beh idempotentny. Otazniky a ine nejednoznacne rozhodnutia sa nezapisuju
   naslepo; zostanu v audite na rozhodnutie.
 
-### Microsoft To Do
+### Denný súhrn rekvizít v Microsoft To Do
 
-- Dunaj, DOK 4 a Riverdale pouzivaju jeden existujuci spolocny Microsoft To Do zoznam. Synchronizacia nesmie vytvarat dalsie Microsoft zoznamy.
-- Jedna aktivna Trello karta rekvizity zodpoveda jednej Microsoft ulohe; stabilna identita je odkaz na Trello kartu, nie iba nazov.
-- Synchronizuje sa nazov, kontextovy popis, Trello odkaz a due date podla najskorsieho naplanovaneho obrazu.
-- Ak Trello karta ani napojeny obraz nema datum, Microsoft termin sa nevymysla.
-- Synchronizacia sa spusta na konci aktualizacie planu aj aktualizacie po porade.
-- Zaverecny dry-run musi pre prislusny projekt potvrdit `to_create=0`, `to_update=0` a `duplicate_exact_titles=0`.
+- Denný súhrn pre Dunaj, DOK 4 a Riverdale sa pripravuje priamo z checklistov naplánovaných obrazových kariet.
+- Súhrny smerujú do zoznamu `Natáčanie – rekvizity`. Postup je v [README.md](README.md).
 
 Nastenky:
 
