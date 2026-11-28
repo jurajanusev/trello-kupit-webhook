@@ -8,6 +8,7 @@ import json
 import unicodedata
 import time
 from datetime import datetime
+from threading import Lock
 from update_dok4_plan_local import (
     Trello as Dok4ScheduleTrello,
     apply as apply_dok4_schedule,
@@ -165,6 +166,13 @@ BOARD_TARGET_LISTS = {
     "CzuD55PR": "6a4776f530468dee7ea5fbfc",  # Riverdale
     "lzNy4AtY": "6a057f30a60d4ab5aee502b6",  # DOK4
 }
+
+CHECKLIST_TODO_LISTS = {
+    "6466543bbf50b83e3e3a1f1c": BOARD_TARGET_LISTS["qCPeWA3e"],
+    "69c2c8feeaf34dde0a908a93": BOARD_TARGET_LISTS["CzuD55PR"],
+}
+CHECKLIST_TODO_TAG = "!!!"
+checklist_todo_lock = Lock()
 
 # Used to interpret legacy checklist text in the continuity registry.
 CHECKLIST_TAG = os.environ.get("CHECKLIST_TAG", "[Z]")
@@ -1894,8 +1902,74 @@ def trello_head():
 
 @app.route("/trello-webhook", methods=["POST"])
 def trello_webhook():
-    # Acknowledge deliveries from existing Trello subscriptions after retirement.
-    return jsonify({"status": "ignored", "reason": "tagged checklist sync retired"}), 200
+    payload = request.get_json(silent=True)
+    action = payload.get("action") if isinstance(payload, dict) else None
+    if not isinstance(action, dict) or not checklist_todo_item(action):
+        return jsonify({"status": "ignored"})
+
+    action_id = action.get("id")
+    if not isinstance(action_id, str) or not re.fullmatch(r"[a-f0-9]{24}", action_id):
+        return jsonify({"status": "ignored"})
+
+    try:
+        # Read the action from Trello before trusting a public callback to create a card.
+        action = trello_get(f"/actions/{action_id}")
+        item_name = checklist_todo_item(action)
+        if not item_name:
+            return jsonify({"status": "ignored"})
+
+        data = action["data"]
+        source = data.get("card", {})
+        item_id = data["checkItem"].get("id")
+        if not source.get("id") or not item_id:
+            return jsonify({"status": "ignored"})
+
+        card = trello_get(f"/cards/{source['id']}", {"fields": "idBoard,shortUrl,closed"})
+        target_list = CHECKLIST_TODO_LISTS.get(card.get("idBoard"))
+        if not target_list or card.get("closed"):
+            return jsonify({"status": "ignored"})
+
+        marker = f"<!-- checklist-todo:{item_id} -->"
+        title = " ".join(item_name.split())[:512]
+        description = f"Zdrojová karta: {card['shortUrl']}\n\n{marker}"
+        if title != item_name:
+            description = f"{item_name}\n\n{description}"
+
+        with checklist_todo_lock:
+            existing = trello_get(f"/lists/{target_list}/cards", {"filter": "all", "fields": "desc"})
+            if any(marker in (entry.get("desc") or "") for entry in existing):
+                return jsonify({"status": "already_copied"})
+            copy = trello_post_body("/cards", {
+                "idList": target_list, "name": title, "desc": description, "pos": "bottom",
+            })
+        return jsonify({"status": "copied", "card_id": copy["id"]})
+    except requests.RequestException as exc:
+        app.logger.warning("Checklist ToDo sync failed for action %s (%s)", action_id, type(exc).__name__)
+        return jsonify({"status": "error"}), 502
+
+
+def checklist_todo_item(action):
+    """Return the item text when this action introduces the ToDo marker."""
+    action_type = action.get("type")
+    if action_type not in ("createCheckItem", "updateCheckItem"):
+        return ""
+
+    data = action.get("data")
+    if not isinstance(data, dict):
+        return ""
+    board = data.get("board")
+    if isinstance(board, dict) and board.get("id") not in CHECKLIST_TODO_LISTS:
+        return ""
+    item = data.get("checkItem")
+    name = item.get("name") if isinstance(item, dict) else None
+    if not isinstance(name, str) or not name.rstrip().endswith(CHECKLIST_TODO_TAG):
+        return ""
+    if action_type == "updateCheckItem":
+        old = data.get("old")
+        old_name = old.get("name") if isinstance(old, dict) else None
+        if not isinstance(old_name, str) or old_name.rstrip().endswith(CHECKLIST_TODO_TAG):
+            return ""
+    return name.rstrip().removesuffix(CHECKLIST_TODO_TAG).strip()
 
 
 @app.route("/api/create-riverdale-workflow-test-v2", methods=["POST"])

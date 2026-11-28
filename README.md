@@ -1,6 +1,10 @@
 # trello-kupit-webhook
 Služba pre Trello, scenáre a natáčacie plány.
 
+Na nástenkách Dunaj – Rekvizity a RIVERDALE dopíš na koniec položky checklistu
+`!!!`. V zozname ToDo na tej istej nástenke vznikne karta s textom položky a
+odkazom na zdrojovú kartu. Funguje to aj pri pridaní novej položky s touto značkou.
+
 Značka `[z]` už nespúšťa kopírovanie do Trello ToDo ani Microsoft To Do.
 Staré synchronizačné endpointy `/api/sync-<project>-prop-cards` a
 `/api/sync-<project>-microsoft-todo` vracajú HTTP 410.
