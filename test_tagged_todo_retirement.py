@@ -5,13 +5,14 @@ from unittest.mock import patch
 os.environ.setdefault("TRELLO_KEY", "test-key")
 os.environ.setdefault("TRELLO_TOKEN", "test-token")
 
-from app import app
+from app import CHECKLIST_TODO_CLIENT, CHECKLIST_TODO_LISTS, app
 
 
 class ChecklistTodoWebhookTests(unittest.TestCase):
     action_id = "a" * 24
     dunaj_id = "6466543bbf50b83e3e3a1f1c"
     riverdale_id = "69c2c8feeaf34dde0a908a93"
+    item_id = "b" * 24
 
     def make_action(self, board_id, action_type="updateCheckItem", name="!!! Stolová lampa", old="Stolová lampa"):
         return {
@@ -20,7 +21,7 @@ class ChecklistTodoWebhookTests(unittest.TestCase):
             "data": {
                 "board": {"id": board_id},
                 "card": {"id": "scene"},
-                "checkItem": {"id": "item", "name": name},
+                "checkItem": {"id": self.item_id, "name": name},
                 "old": {"name": old},
             },
         }
@@ -33,7 +34,8 @@ class ChecklistTodoWebhookTests(unittest.TestCase):
             with self.subTest(board_id=board_id):
                 action = self.make_action(board_id, action_type)
                 card = {"idBoard": board_id, "shortUrl": "https://trello.com/c/source", "due": due}
-                with patch("app.trello_get", side_effect=[action, card, []]) as read:
+                item = {"name": "!!! Stolová lampa", "state": "incomplete"}
+                with patch("app.trello_get", side_effect=[action, card, item, []]) as read:
                     with patch("app.trello_post_body", return_value={"id": "copy"}) as write:
                         response = app.test_client().post("/trello-webhook", json={"action": action})
                 self.assertEqual(response.get_json(), {"status": "copied", "card_id": "copy"})
@@ -45,16 +47,15 @@ class ChecklistTodoWebhookTests(unittest.TestCase):
                 write.assert_called_once_with("/cards", {
                     "idList": list_id,
                     "name": "Stolová lampa",
-                    "desc": description + "<!-- checklist-todo:item -->",
+                    "desc": description + f"<!-- checklist-todo:{self.item_id} -->",
                     "pos": "bottom",
                 })
 
-    def test_ignores_events_without_a_new_marker_on_a_supported_board(self):
+    def test_ignores_irrelevant_events(self):
         actions = (
             self.make_action(self.dunaj_id, name="Lampa [z]"),
             self.make_action(self.dunaj_id, name="Lampa !!! poznámka"),
             self.make_action(self.dunaj_id, name="Lampa !!!"),
-            self.make_action(self.dunaj_id, name="!!! Druhá lampa", old="!!! Lampa"),
             self.make_action(self.dunaj_id, name="!!!"),
             self.make_action(self.dunaj_id, action_type="updateCheckItemStateOnCard"),
             self.make_action("other-board"),
@@ -78,12 +79,66 @@ class ChecklistTodoWebhookTests(unittest.TestCase):
     def test_repeated_delivery_does_not_create_another_copy(self):
         action = self.make_action(self.dunaj_id, old="Stolová lampa !!!")
         card = {"idBoard": self.dunaj_id, "shortUrl": "https://trello.com/c/source"}
-        cards = [{"desc": "Zdrojová karta\n\n<!-- checklist-todo:item -->"}]
-        with patch("app.trello_get", side_effect=[action, card, cards]):
+        item = {"name": "!!! Stolová lampa", "state": "incomplete"}
+        cards = [{"name": "Stolová lampa", "dueComplete": False,
+                  "desc": f"Zdrojová karta\n\n<!-- checklist-todo:{self.item_id} -->"}]
+        with patch("app.trello_get", side_effect=[action, card, item, cards]):
             with patch("app.trello_post_body") as write:
                 response = app.test_client().post("/trello-webhook", json={"action": action})
                 self.assertEqual(response.get_json(), {"status": "already_copied"})
                 write.assert_not_called()
+
+    def test_checklist_state_follows_widget_to_existing_card_on_both_boards(self):
+        for board, complete in ((self.dunaj_id, True), (self.riverdale_id, False)):
+            with self.subTest(board=board):
+                action = self.make_action(board, "updateCheckItemStateOnCard")
+                state = "complete" if complete else "incomplete"
+                action["data"]["checkItem"]["state"] = state
+                card = {"idBoard": board, "shortUrl": "https://trello.com/c/source"}
+                item = {"name": "!!! Stolová lampa", "state": state}
+                copies = [{"id": "copy", "dueComplete": not complete,
+                           "desc": f"<!-- checklist-todo:{self.item_id} -->"}]
+                with patch("app.trello_get", side_effect=[action, card, item, copies]), patch("app.trello_put_body") as write:
+                    response = app.test_client().post("/trello-webhook", json={"action": action})
+                self.assertEqual(response.status_code, 200)
+                write.assert_called_once_with("/cards/copy", {"dueComplete": str(complete).lower()},
+                                              client_identifier=CHECKLIST_TODO_CLIENT)
+
+    def test_todo_card_check_and_reopen_updates_the_linked_checklist(self):
+        for board in (self.dunaj_id, self.riverdale_id):
+            for complete in (True, False):
+                with self.subTest(board=board, complete=complete):
+                    action = self.make_action(board, "updateCard")
+                    action["data"]["card"] = {"id": "copy", "dueComplete": complete}
+                    action["data"]["old"] = {"dueComplete": not complete}
+                    todo = {"idBoard": board, "idList": CHECKLIST_TODO_LISTS[board], "dueComplete": complete,
+                            "desc": f"Zdrojová karta: https://trello.com/c/source\r\n\r\n<!-- checklist-todo:{self.item_id} -->"}
+                    source = {"id": "scene", "idBoard": board}
+                    item = {"name": "!!! Stolová lampa", "state": "incomplete" if complete else "complete"}
+                    with patch("app.trello_get", side_effect=[action, todo, source, item]), patch("app.trello_put_body") as write:
+                        response = app.test_client().post("/trello-webhook", json={"action": action})
+                    self.assertEqual(response.get_json(), {"status": "synced"})
+                    write.assert_called_once_with(f"/cards/scene/checkItem/{self.item_id}",
+                                                  {"state": "complete" if complete else "incomplete"},
+                                                  client_identifier=CHECKLIST_TODO_CLIENT)
+
+    def test_does_not_replay_a_stale_checkmark(self):
+        action = self.make_action(self.dunaj_id, "updateCheckItemStateOnCard")
+        action["data"]["checkItem"]["state"] = "complete"
+        card = {"idBoard": self.dunaj_id}
+        item = {"name": "!!! Stolová lampa", "state": "incomplete"}
+        with patch("app.trello_get", side_effect=[action, card, item]), patch("app.trello_put_body") as write:
+            response = app.test_client().post("/trello-webhook", json={"action": action})
+        self.assertEqual(response.get_json(), {"status": "stale"})
+        write.assert_not_called()
+
+    def test_ignores_loopback_delivery(self):
+        action = self.make_action(self.dunaj_id)
+        with patch("app.trello_get") as read:
+            response = app.test_client().post("/trello-webhook", json={"action": action},
+                                              headers={"X-Trello-Client-Identifier": CHECKLIST_TODO_CLIENT})
+        self.assertEqual(response.get_json(), {"status": "ignored"})
+        read.assert_not_called()
 
 
 class TaggedTodoRetirementTests(unittest.TestCase):

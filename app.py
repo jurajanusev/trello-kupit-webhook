@@ -173,6 +173,9 @@ CHECKLIST_TODO_LISTS = {
     "69c2c8feeaf34dde0a908a93": BOARD_TARGET_LISTS["CzuD55PR"],
 }
 CHECKLIST_TODO_TAG = "!!!"
+CHECKLIST_TODO_CLIENT = "rekvizity-checklist-todo-sync"
+CHECKLIST_TODO_MARKER = re.compile(r"<!-- checklist-todo:([a-f0-9]{24}) -->")
+CHECKLIST_TODO_SOURCE = re.compile(r"^Zdrojová karta: https://trello\.com/c/([A-Za-z0-9]+)(?:/[^\s]*)?\r?$", re.M)
 checklist_todo_lock = Lock()
 
 # Used to interpret legacy checklist text in the continuity registry.
@@ -235,10 +238,11 @@ def trello_post_body(path, data=None):
     return r.json()
 
 
-def trello_put_body(path, data=None):
+def trello_put_body(path, data=None, *, client_identifier=None):
     data = data or {}
     data.update({"key": API_KEY, "token": TOKEN})
-    r = trello_request("PUT", f"{BASE}{path}", data=data, timeout=20)
+    options = {"headers": {"X-Trello-Client-Identifier": client_identifier}} if client_identifier else {}
+    r = trello_request("PUT", f"{BASE}{path}", data=data, timeout=20, **options)
 
     if not r.ok:
         print("TRELLO PUT BODY ERROR:", r.status_code, r.text)
@@ -1898,14 +1902,16 @@ def home():
 
 @app.route("/trello-webhook", methods=["HEAD"])
 def trello_head():
-    return "", 200
+    return "", 200, {"X-Checklist-ToDo-Sync": "bidirectional"}
 
 
 @app.route("/trello-webhook", methods=["POST"])
 def trello_webhook():
     payload = request.get_json(silent=True)
     action = payload.get("action") if isinstance(payload, dict) else None
-    if not isinstance(action, dict) or not checklist_todo_item(action):
+    if request.headers.get("X-Trello-Client-Identifier") == CHECKLIST_TODO_CLIENT:
+        return jsonify({"status": "ignored"})
+    if not checklist_todo_event(action):
         return jsonify({"status": "ignored"})
 
     action_id = action.get("id")
@@ -1913,71 +1919,143 @@ def trello_webhook():
         return jsonify({"status": "ignored"})
 
     try:
-        # Read the action from Trello before trusting a public callback to create a card.
+        # Read the action from Trello before trusting a public callback to make changes.
         action = trello_get(f"/actions/{action_id}")
-        item_name = checklist_todo_item(action)
-        if not item_name:
+        if not checklist_todo_event(action):
             return jsonify({"status": "ignored"})
-
-        data = action["data"]
-        source = data.get("card", {})
-        item_id = data["checkItem"].get("id")
-        if not source.get("id") or not item_id:
-            return jsonify({"status": "ignored"})
-
-        card = trello_get(f"/cards/{source['id']}", {"fields": "idBoard,shortUrl,closed,due"})
-        target_list = CHECKLIST_TODO_LISTS.get(card.get("idBoard"))
-        if not target_list or card.get("closed"):
-            return jsonify({"status": "ignored"})
-
-        marker = f"<!-- checklist-todo:{item_id} -->"
-        title = " ".join(item_name.split())[:512]
-        description_parts = [f"Zdrojová karta: {card['shortUrl']}"]
-        if due := card.get("due"):
-            shooting_date = datetime.fromisoformat(due.replace("Z", "+00:00")).astimezone(
-                ZoneInfo("Europe/Bratislava")
-            ).date()
-            # The Android plan treats cards with a due date as scenes, even without checklists.
-            description_parts.append(f"**Termín natáčania:** {shooting_date:%d.%m.%Y}")
-        if title != item_name:
-            description_parts.insert(0, item_name)
-        description_parts.append(marker)
-
         with checklist_todo_lock:
-            existing = trello_get(f"/lists/{target_list}/cards", {"filter": "all", "fields": "desc"})
-            if any(marker in (entry.get("desc") or "") for entry in existing):
-                return jsonify({"status": "already_copied"})
-            copy = trello_post_body("/cards", {
-                "idList": target_list, "name": title, "desc": "\n\n".join(description_parts), "pos": "bottom",
-            })
-        return jsonify({"status": "copied", "card_id": copy["id"]})
+            result = (checklist_todo_from_card(action) if action["type"] == "updateCard"
+                      else checklist_todo_from_item(action))
+        return jsonify(result)
     except requests.RequestException as exc:
+        if exc.response is not None and exc.response.status_code == 404:
+            return jsonify({"status": "missing_source"})
         app.logger.warning("Checklist ToDo sync failed for action %s (%s)", action_id, type(exc).__name__)
         return jsonify({"status": "error"}), 502
 
 
-def checklist_todo_item(action):
-    """Return the item text when this action introduces the ToDo marker."""
-    action_type = action.get("type")
-    if action_type not in ("createCheckItem", "updateCheckItem"):
-        return ""
-
+def checklist_todo_event(action):
+    if not isinstance(action, dict):
+        return False
     data = action.get("data")
     if not isinstance(data, dict):
-        return ""
-    board = data.get("board")
-    if isinstance(board, dict) and board.get("id") not in CHECKLIST_TODO_LISTS:
-        return ""
+        return False
+    board = data.get("board") or {}
+    if not isinstance(board, dict) or (board and board.get("id") not in CHECKLIST_TODO_LISTS):
+        return False
+    kind = action.get("type")
+    if kind == "updateCard":
+        old, card = data.get("old"), data.get("card")
+        return (isinstance(old, dict) and "dueComplete" in old and isinstance(card, dict)
+                and isinstance(card.get("dueComplete"), bool))
     item = data.get("checkItem")
-    name = item.get("name") if isinstance(item, dict) else None
-    if not isinstance(name, str) or not name.lstrip().startswith(CHECKLIST_TODO_TAG):
-        return ""
-    if action_type == "updateCheckItem":
-        old = data.get("old")
-        old_name = old.get("name") if isinstance(old, dict) else None
-        if not isinstance(old_name, str) or old_name.lstrip().startswith(CHECKLIST_TODO_TAG):
-            return ""
-    return name.lstrip().removeprefix(CHECKLIST_TODO_TAG).strip()
+    if not isinstance(item, dict):
+        return False
+    if kind == "updateCheckItemStateOnCard":
+        return item.get("state") in ("complete", "incomplete")
+    return kind in ("createCheckItem", "updateCheckItem") and bool(checklist_todo_name(item))
+
+
+def checklist_todo_name(item):
+    name = item.get("name")
+    if isinstance(name, str) and name.lstrip().startswith(CHECKLIST_TODO_TAG):
+        return name.lstrip()[len(CHECKLIST_TODO_TAG):].strip()
+    return ""
+
+
+def checklist_todo_update(path, changes):
+    return trello_put_body(path, changes, client_identifier=CHECKLIST_TODO_CLIENT)
+
+
+def checklist_todo_copy(card, target_list, item_id, item_name, complete):
+    title = " ".join(item_name.split())[:512]
+    parts = [f"Zdrojová karta: {card['shortUrl']}"]
+    if due := card.get("due"):
+        shooting_date = datetime.fromisoformat(due.replace("Z", "+00:00")).astimezone(
+            ZoneInfo("Europe/Bratislava")
+        ).date()
+        parts.append(f"**Termín natáčania:** {shooting_date:%d.%m.%Y}")
+    if title != item_name:
+        parts.insert(0, item_name)
+    parts.append(f"<!-- checklist-todo:{item_id} -->")
+    copy = trello_post_body("/cards", {
+        "idList": target_list, "name": title, "desc": "\n\n".join(parts),
+        "pos": "bottom",
+    })
+    if complete:
+        checklist_todo_update(f"/cards/{copy['id']}", {"dueComplete": "true"})
+    return copy
+
+
+def checklist_todo_from_item(action):
+    data = action["data"]
+    source_id = (data.get("card") or {}).get("id")
+    item_id = data["checkItem"].get("id")
+    if not source_id or not item_id:
+        return {"status": "ignored"}
+    card = trello_get(f"/cards/{source_id}", {"fields": "idBoard,idList,shortUrl,closed,due"})
+    target_list = CHECKLIST_TODO_LISTS.get(card.get("idBoard"))
+    if not target_list or card.get("closed") or card.get("idList") == target_list:
+        return {"status": "ignored"}
+    item = trello_get(f"/cards/{source_id}/checkItem/{item_id}", {"fields": "name,state"})
+    item_name = checklist_todo_name(item)
+    state = item.get("state")
+    if not item_name or state not in ("complete", "incomplete"):
+        return {"status": "ignored"}
+    if action["type"] == "updateCheckItemStateOnCard" and data["checkItem"]["state"] != state:
+        return {"status": "stale"}
+    complete = state == "complete"
+    copies = trello_get(f"/lists/{target_list}/cards", {
+        "filter": "all", "fields": "name,desc,dueComplete,closed",
+    })
+    linked = [entry for entry in copies if CHECKLIST_TODO_MARKER.findall(entry.get("desc") or "") == [item_id]]
+    title = " ".join(item_name.split())[:512]
+    for entry in linked:
+        if entry.get("closed"):
+            continue
+        changes = {}
+        if entry.get("dueComplete") != complete:
+            changes["dueComplete"] = str(complete).lower()
+        if action["type"] == "updateCheckItem" and entry.get("name") != title:
+            changes["name"] = title
+        if changes:
+            checklist_todo_update(f"/cards/{entry['id']}", changes)
+    if linked:
+        return {"status": "already_copied"}
+    copy = checklist_todo_copy(card, target_list, item_id, item_name, complete)
+    return {"status": "copied", "card_id": copy["id"]}
+
+
+def checklist_todo_from_card(action):
+    data = action["data"]
+    card_id = data["card"].get("id")
+    if not card_id:
+        return {"status": "ignored"}
+    todo = trello_get(f"/cards/{card_id}", {"fields": "idBoard,idList,closed,dueComplete,desc"})
+    board = todo.get("idBoard")
+    target_list = CHECKLIST_TODO_LISTS.get(board)
+    if not target_list or todo.get("closed") or todo.get("idList") != target_list:
+        return {"status": "ignored"}
+    complete = data["card"]["dueComplete"]
+    if todo.get("dueComplete") != complete:
+        return {"status": "stale"}
+    desc = todo.get("desc") or ""
+    items = CHECKLIST_TODO_MARKER.findall(desc)
+    sources = CHECKLIST_TODO_SOURCE.findall(desc)
+    if len(items) != 1 or len(sources) != 1:
+        return {"status": "ignored"}
+    source = trello_get(f"/cards/{sources[0]}", {"fields": "idBoard,idList,closed"})
+    if source.get("closed") or source.get("idBoard") != board or source.get("idList") == target_list:
+        return {"status": "ignored"}
+    item_path = f"/cards/{source['id']}/checkItem/{items[0]}"
+    item = trello_get(item_path, {"fields": "name,state"})
+    if not checklist_todo_name(item) or item.get("state") not in ("complete", "incomplete"):
+        return {"status": "ignored"}
+    state = "complete" if complete else "incomplete"
+    if item["state"] == state:
+        return {"status": "unchanged"}
+    checklist_todo_update(item_path, {"state": state})
+    return {"status": "synced"}
 
 
 @app.route("/api/create-riverdale-workflow-test-v2", methods=["POST"])

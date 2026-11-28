@@ -7,6 +7,12 @@ vznikne jedna karta na položku s odkazom na zdrojovú kartu. Pravidlo funguje
 aj pri pridaní novej označenej položky. Termín zo zdrojovej karty sa zapíše do
 popisu kópie. Widget „Na vybavenie“ zobrazuje pôvodnú položku checklistu.
 
+Zelená fajka na ToDo karte zaškrtne túto položku checklistu. Zmena stavu
+checklistu sa prenesie na prepojenú kartu vrátane opätovného otvorenia.
+Aplikácia Rekvizity od verzie 0.1.26 odosiela fajku v položke `!!!`
+do checklistu pomocou používateľovho Trello tokenu s oprávnením `read,write`.
+Widget načíta zmeny z Trella pri ďalšej plánovanej alebo ručnej obnove.
+
 Značka `[z]` už nespúšťa kopírovanie do Trello ToDo ani Microsoft To Do.
 Staré synchronizačné endpointy `/api/sync-<project>-prop-cards` a
 `/api/sync-<project>-microsoft-todo` vracajú HTTP 410.
