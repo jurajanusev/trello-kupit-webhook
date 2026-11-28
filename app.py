@@ -1902,7 +1902,7 @@ def home():
 
 @app.route("/trello-webhook", methods=["HEAD"])
 def trello_head():
-    return "", 200, {"X-Checklist-ToDo-Sync": "bidirectional-v2"}
+    return "", 200, {"X-Checklist-ToDo-Sync": "bidirectional-v2", "X-Checklist-ToDo-Dates": "due"}
 
 
 @app.route("/trello-webhook", methods=["POST"])
@@ -1978,17 +1978,19 @@ def checklist_todo_newer_card_completion(card_id, event_date):
 def checklist_todo_copy(card, target_list, item_id, item_name, complete):
     title = " ".join(item_name.split())[:512]
     parts = [f"Zdrojová karta: {card['shortUrl']}"]
+    dates = {}
     if due := card.get("due"):
         shooting_date = datetime.fromisoformat(due.replace("Z", "+00:00")).astimezone(
             ZoneInfo("Europe/Bratislava")
         ).date()
         parts.append(f"**Termín natáčania:** {shooting_date:%d.%m.%Y}")
+        dates = {"due": due, "dueReminder": -1}
     if title != item_name:
         parts.insert(0, item_name)
     parts.append(f"<!-- checklist-todo:{item_id} -->")
     copy = trello_post_body("/cards", {
         "idList": target_list, "name": title, "desc": "\n\n".join(parts),
-        "pos": "bottom",
+        "pos": "bottom", **dates,
     })
     if complete:
         checklist_todo_update(f"/cards/{copy['id']}", {"dueComplete": "true"})

@@ -5,7 +5,8 @@ Na nástenkách Dunaj – Rekvizity a RIVERDALE pridaj `!!!` na začiatok polož
 checklistu, napríklad `!!! Stolová lampa`. V zozname ToDo na tej istej nástenke
 vznikne jedna karta na položku s odkazom na zdrojovú kartu. Pravidlo funguje
 aj pri pridaní novej označenej položky. Termín zo zdrojovej karty sa zapíše do
-popisu kópie. Widget „Na vybavenie“ zobrazuje pôvodnú položku checklistu.
+popisu a do poľa dátumu splnenia kópie, podľa ktorého sa dá zoznam zoradiť.
+Widget „Na vybavenie“ zobrazuje pôvodnú položku checklistu.
 
 Zelená fajka na ToDo karte zaškrtne túto položku checklistu. Zmena stavu
 checklistu sa prenesie na prepojenú kartu vrátane opätovného otvorenia.

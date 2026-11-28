@@ -49,6 +49,7 @@ class ChecklistTodoWebhookTests(unittest.TestCase):
                     "name": "Stolová lampa",
                     "desc": description + f"<!-- checklist-todo:{self.item_id} -->",
                     "pos": "bottom",
+                    **({"due": due, "dueReminder": -1} if due else {}),
                 })
 
     def test_ignores_irrelevant_events(self):
